@@ -177,7 +177,22 @@ class ScaleCoordinator(DataUpdateCoordinator[ScaleState]):
                 bluetooth.BluetoothScanningMode.ACTIVE,
             )
         )
+        # HA drops advertisements whose payload is unchanged before the callback
+        # above runs, and this scale re-wakes with an identical payload every
+        # time. This one fires for every packet, so each wake-up is seen.
+        self.config_entry.async_on_unload(
+            bluetooth.async_register_advertisement_callback(
+                self.hass, self._async_on_every_advertisement, self.address
+            )
+        )
         self.config_entry.async_on_unload(self._async_cancel)
+
+    @callback
+    def _async_on_every_advertisement(
+        self, service_info: bluetooth.BluetoothServiceInfoBleak
+    ) -> None:
+        """Any advertisement at all means the scale is awake."""
+        self._async_maybe_start(service_info.name)
 
     @callback
     def _async_cancel(self) -> None:
