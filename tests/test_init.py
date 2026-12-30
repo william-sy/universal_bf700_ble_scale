@@ -16,7 +16,12 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
-from custom_components.universal_bf700_ble_scale.const import DOMAIN, EVENT_MEASUREMENT
+from custom_components.universal_bf700_ble_scale.const import (
+    CONF_START_BYTE,
+    DOMAIN,
+    EVENT_MEASUREMENT,
+)
+from custom_components.universal_bf700_ble_scale.coordinator import parse_stored_start_byte
 from custom_components.universal_bf700_ble_scale.diagnostics import (
     async_get_config_entry_diagnostics,
 )
@@ -104,6 +109,38 @@ async def test_adopted_uid_is_persisted_without_reload(hass: HomeAssistant) -> N
         patcher.stop()
     assert entry.subentries["bobid"].data["uid"] == "abcd"
     assert entry.runtime_data is coordinator  # not reloaded
+
+
+def test_parse_stored_start_byte() -> None:
+    assert parse_stored_start_byte("f7") == 0xF7
+    assert parse_stored_start_byte("E7") == 0xE7
+    assert parse_stored_start_byte(None) is None
+    assert parse_stored_start_byte("00") is None
+    assert parse_stored_start_byte("garbage") is None
+    assert parse_stored_start_byte(0xF7) is None
+
+
+async def test_start_byte_is_persisted_and_reused(hass: HomeAssistant) -> None:
+    result = SessionResult(battery=80, start_byte=0xF7)
+    client, patcher, session = _session(result)
+    try:
+        with patch(CONNECT, AsyncMock(return_value=client)):
+            entry = await _setup(hass)
+            coordinator = entry.runtime_data
+            assert session.call_args.kwargs["preferred_start"] is None
+            assert coordinator.start_byte == 0xF7
+            assert entry.data[CONF_START_BYTE] == "f7"
+            # "Scan now" clears the cooldown left by the session run at setup
+            await hass.services.async_call(
+                "button",
+                "press",
+                {"entity_id": "button.sanitas_sbf70_scan_now"},
+                blocking=True,
+            )
+            await hass.async_block_till_done(wait_background_tasks=True)
+            assert session.call_args.kwargs["preferred_start"] == 0xF7
+    finally:
+        patcher.stop()
 
 
 async def test_session_failure_is_swallowed(hass: HomeAssistant) -> None:

@@ -94,8 +94,10 @@ MAX_WEIGHT_KG = 300.0
 _BF700_NAME_HINTS = ("bf-700", "bf-800", "bf800", "libra-b", "libra-w", "libra")
 
 
-def start_byte_candidates(name: str | None) -> tuple[int, int]:
-    """Return start bytes to try, most likely first, based on the BLE name."""
+def start_byte_candidates(name: str | None, preferred: int | None = None) -> tuple[int, int]:
+    """Return start bytes to try, most likely first (``preferred`` beats the name hint)."""
+    if preferred in (START_E7, START_F7):
+        return (preferred, START_F7 if preferred == START_E7 else START_E7)
     lowered = (name or "").lower()
     if any(hint in lowered for hint in _BF700_NAME_HINTS):
         return (START_F7, START_E7)

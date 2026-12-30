@@ -107,6 +107,7 @@ class SessionResult:
     """What a session produced."""
 
     battery: int | None = None
+    start_byte: int | None = None
     # person key -> new uid, for people adopted from slots created by another app
     adopted: dict[str, int] = field(default_factory=dict)
     # person key -> valid weigh-ins, oldest first
@@ -129,10 +130,11 @@ class ScaleSession:
         measure_timeout: float = 45.0,
         step_timeout: float = 5.0,
         delete_uids: Sequence[int] = (),
+        preferred_start: int | None = None,
     ) -> None:
         """Initialise the session."""
         self._client = client
-        self._candidates = start_byte_candidates(name)
+        self._candidates = start_byte_candidates(name, preferred_start)
         self._people = list(people)
         self._uids: dict[str, int] = {p.key: p.uid for p in people}
         self._measure_timeout = measure_timeout
@@ -259,6 +261,7 @@ class ScaleSession:
                 _LOGGER.debug("No init ack with start byte 0x%02x", start)
                 continue
             _LOGGER.debug("Scale speaks start byte 0x%02x", start)
+            self._result.start_byte = start
             return
         raise SessionError("scale did not answer init (wrong device or asleep)")
 

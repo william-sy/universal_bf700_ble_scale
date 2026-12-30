@@ -37,3 +37,4 @@ EVENT_MEASUREMENT = f"{DOMAIN}_measurement"
 
 CONF_ADOPTED = "adopted"
 CONF_PENDING_DELETE = "pending_delete"
+CONF_START_BYTE = "start_byte"

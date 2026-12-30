@@ -235,6 +235,21 @@ async def test_f7_dialect_autodetected_despite_name():
     # Name hints E7 first; session must fall back to F7.
     result = await session(scale, name="Some Scale").run()
     assert best(result).weight_kg == 75.0
+    assert result.start_byte == 0xF7
+
+
+async def test_preferred_start_byte_skips_wrong_dialect():
+    scale = FakeScale(
+        speaks=0xF7,
+        users=[(UID, "BOB", 1990)],
+        live=frames_for_record(0xF7, 0x59, record(75.0), UID),
+    )
+    # Name hints E7 first, but the remembered F7 must be tried first.
+    result = await session(scale, name="Some Scale", preferred_start=0xF7).run()
+    assert best(result).weight_kg == 75.0
+    assert result.start_byte == 0xF7
+    f7_init = scale.written.index(b"\xf6\x01")
+    assert b"\xe6\x01" not in scale.written[:f7_init]
 
 
 async def test_stuck_12_80_placeholder_is_discarded():
@@ -283,6 +298,13 @@ def test_profile_payload_layout():
 def test_start_byte_hints():
     assert start_byte_candidates("SANITAS SBF70")[0] == 0xE7
     assert start_byte_candidates("BF-800")[0] == 0xF7
+    # A remembered start byte beats the name hint, in both directions.
+    assert start_byte_candidates("SANITAS SBF70", 0xF7) == (0xF7, 0xE7)
+    assert start_byte_candidates("BF-800", 0xE7) == (0xE7, 0xF7)
+    # Invalid or missing preferred values fall back to the hint order.
+    assert start_byte_candidates("BF-800", 0x00) == (0xF7, 0xE7)
+    assert start_byte_candidates("SANITAS SBF70", None) == (0xE7, 0xF7)
+    assert start_byte_candidates("SANITAS SBF70", 0x00) == (0xE7, 0xF7)
 
 
 async def test_first_weighin_before_profile_is_adopted():

@@ -29,6 +29,7 @@ from .const import (
     CONF_NICKNAME,
     CONF_PENDING_DELETE,
     CONF_SEX,
+    CONF_START_BYTE,
     CONF_UID,
     DEFAULT_SCAN_MINUTES,
     DOMAIN,
@@ -37,7 +38,7 @@ from .const import (
     SEX_MALE,
     SUBENTRY_PERSON,
 )
-from .protocol import Measurement, RemoteUser, UserProfile
+from .protocol import START_E7, START_F7, Measurement, RemoteUser, UserProfile
 from .session import Person, ScaleSession, SessionError
 
 _LOGGER = logging.getLogger(__name__)
@@ -66,6 +67,15 @@ def profile_from_data(data: Mapping[str, Any]) -> UserProfile:
     )
 
 
+def parse_stored_start_byte(value: Any) -> int | None:
+    """Parse the stored start byte, ignoring missing or corrupt values."""
+    try:
+        parsed = int(value, 16)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed in (START_E7, START_F7) else None
+
+
 def people_signature(entry: ConfigEntry) -> frozenset[tuple[str, Any]]:
     """Everything about the people that matters except the (auto-adopted) uid."""
     return frozenset(
@@ -85,6 +95,7 @@ class ScaleCoordinator(DataUpdateCoordinator[ScaleState]):
         super().__init__(hass, _LOGGER, config_entry=entry, name=entry.title)
         self.address: str = entry.data[CONF_ADDRESS]
         self.scale_name: str | None = entry.data.get("name")
+        self.start_byte: int | None = parse_stored_start_byte(entry.data.get(CONF_START_BYTE))
         self.data = ScaleState()
         self.signature = people_signature(entry)
         self.known = self.build_known()
@@ -260,6 +271,7 @@ class ScaleCoordinator(DataUpdateCoordinator[ScaleState]):
                 self.scale_name,
                 self.people(),
                 delete_uids=self.pending_delete(),
+                preferred_start=self.start_byte,
                 **kwargs,
             ).run()
         except (SessionError, BleakError, TimeoutError) as err:
@@ -278,6 +290,13 @@ class ScaleCoordinator(DataUpdateCoordinator[ScaleState]):
                     sub,
                     data={**sub.data, CONF_UID: f"{uid:x}", CONF_ADOPTED: True},
                 )
+
+        if result.start_byte is not None and result.start_byte != self.start_byte:
+            self.start_byte = result.start_byte
+            self.hass.config_entries.async_update_entry(
+                self.config_entry,
+                data={**self.config_entry.data, CONF_START_BYTE: f"{result.start_byte:x}"},
+            )
 
         self.known = self.build_known()
         if result.deleted:
