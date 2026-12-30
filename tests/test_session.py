@@ -58,7 +58,17 @@ class FakeScale:
     """Minimal scale simulator speaking the E7 or F7 dialect."""
 
     def __init__(
-        self, start=0xE7, users=(), saved=(), live=None, speaks=None, unknown=(), reference=False
+        self,
+        start=0xE7,
+        users=(),
+        saved=(),
+        live=None,
+        speaks=None,
+        unknown=(),
+        reference=False,
+        saved_ack_status_first=False,
+        saved_no_ack=(),
+        saved_frame_limit=None,
     ):
         self.start = start
         self.speaks = speaks or start
@@ -68,6 +78,10 @@ class FakeScale:
         self.push_live = False  # push them without being asked
         self.written: list[bytes] = []
         self.cb = None
+        self.saved_ack_status_first = saved_ack_status_first  # alt 0x41 ack layout
+        self.saved_no_ack = set(saved_no_ack)  # uids whose 0x41 is never acked
+        # uid -> max 0x42 frames sent after the ack (0 = frames never arrive)
+        self.saved_frame_limit = dict(saved_frame_limit or {})
         self.unknown = list(unknown)  # (id, ts, raw_weight, impedance)
         self.reference = reference
         self.assigned = None
@@ -120,9 +134,17 @@ class FakeScale:
         elif cmd == 0x35:
             self._send(bytes([s, 0xF0, 0x35, 0]))
         elif cmd == 0x41:
-            self._send(bytes([s, 0xF0, 0x41, 0, len(self.saved) * 2]))
-            for rec in self.saved:
-                self._send(*frames_for_record(s, 0x42, rec))
+            uid = int.from_bytes(data[2:10], "big")
+            if uid in self.saved_no_ack:
+                return
+            # Hardware: ack byte 3 = total parts, 0x42 frames numbered 1..N globally.
+            # Optionally emit the transposed status-first ack some firmware may use.
+            parts = [f for rec in self.saved for f in frames_for_record(s, 0x42, rec)]
+            ack_tail = [0, len(parts)] if self.saved_ack_status_first else [len(parts), 0]
+            self._send(bytes([s, 0xF0, 0x41, *ack_tail]))
+            total = len(parts)
+            parts = parts[: self.saved_frame_limit.get(uid, total)]
+            self._send(*[f[:2] + bytes([total, i + 1]) + f[4:] for i, f in enumerate(parts)])
         elif cmd == 0x43:
             self.saved.clear()
             self._send(bytes([s, 0xF0, 0x43, 0]))
@@ -176,6 +198,24 @@ def best(result, key="bob"):
     return found[-1] if found else None
 
 
+def serve_saved(scale, store):
+    """Serve per-uid saved lists (like test_two_people_drained_in_one_session)."""
+    orig = scale.write_gatt_char
+
+    async def write(char, data, response):
+        if data[1:2] == b"\x41":
+            scale.saved = list(store.get(int.from_bytes(data[2:10], "big"), []))
+        await orig(char, data, response)
+
+    scale.write_gatt_char = write
+
+
+def wrote(scale, cmd, uid):
+    return any(
+        len(w) > 9 and w[1] == cmd and int.from_bytes(w[2:10], "big") == uid for w in scale.written
+    )
+
+
 async def test_live_measurement_existing_user():
     live = [
         bytes([0xE7, 0x58, 1, 0, 0]),  # settling: the 12.80 trap
@@ -200,6 +240,26 @@ async def test_saved_measurement_then_deleted():
     assert best(result).weight_kg == 70.0
     assert scale.saved == []
     assert not any(w[1:2] == b"\x40" for w in scale.written)  # no live measure needed
+
+
+async def test_multiple_saved_measurements_drained_and_deleted():
+    # Hardware ack is f0 41 <total parts> 00, frames numbered globally (04, 01..04).
+    scale = FakeScale(users=[(UID, "BOB", 1990)], saved=[record(70.0), record(71.0)])
+    result = await session(scale).run()
+    assert [m.weight_kg for m in result.measurements["bob"]] == [70.0, 71.0]
+    assert scale.saved == []
+
+
+async def test_saved_ack_status_first_layout_accepted():
+    # Tolerated variant: f0 41 00 <total parts> (status-first, cf. issue #1).
+    scale = FakeScale(
+        users=[(UID, "BOB", 1990)],
+        saved=[record(70.0), record(71.0)],
+        saved_ack_status_first=True,
+    )
+    result = await session(scale).run()
+    assert [m.weight_kg for m in result.measurements["bob"]] == [70.0, 71.0]
+    assert scale.saved == []
 
 
 async def test_adds_unknown_user():
@@ -365,6 +425,54 @@ async def test_two_people_drained_in_one_session():
     assert best(result, "bob").weight_kg == 80.0
     assert best(result, "ann").weight_kg == 58.0
     assert result.battery == 94
+
+
+async def test_saved_ack_timeout_for_first_person_skips_rest():
+    store = {UID: [record(80.0)], 0x99: [record(58.0)]}
+    scale = FakeScale(users=[(UID, "BOB", 1990), (0x99, "ANN", 1985)], saved_no_ack={UID})
+    serve_saved(scale, store)
+    result = await session(scale, people=[PERSON, ANN]).run()
+    assert result.battery == 94
+    assert best(result, "bob") is None
+    assert best(result, "ann") is None  # not fetched, nothing misattributed
+    assert not wrote(scale, 0x41, 0x99)
+    assert not any(w[1] == 0x43 for w in scale.written if len(w) > 1)
+
+
+async def test_saved_ack_timeout_for_last_person_keeps_earlier_result():
+    store = {UID: [record(80.0)], 0x99: [record(58.0)]}
+    scale = FakeScale(users=[(UID, "BOB", 1990), (0x99, "ANN", 1985)], saved_no_ack={0x99})
+    serve_saved(scale, store)
+    result = await session(scale, people=[PERSON, ANN]).run()
+    assert best(result, "bob").weight_kg == 80.0
+    assert best(result, "ann") is None
+    assert wrote(scale, 0x43, UID)
+    assert not wrote(scale, 0x43, 0x99)
+
+
+async def test_saved_drain_timeout_no_frames_continues_without_delete():
+    # Ack promises Bob's parts but no 0x42 frames ever arrive.
+    store = {UID: [record(80.0)], 0x99: [record(58.0)]}
+    scale = FakeScale(
+        users=[(UID, "BOB", 1990), (0x99, "ANN", 1985)],
+        saved_frame_limit={UID: 0},
+    )
+    serve_saved(scale, store)
+    result = await session(scale, people=[PERSON, ANN]).run()
+    assert best(result, "bob") is None
+    assert best(result, "ann").weight_kg == 58.0
+    assert not wrote(scale, 0x43, UID)
+    assert wrote(scale, 0x43, 0x99)
+
+
+async def test_saved_drain_timeout_after_partial_delivery_not_deleted():
+    # First record arrives, the rest never do: keep it, delete nothing.
+    recs = [record(70.0), record(71.0)]
+    scale = FakeScale(users=[(UID, "BOB", 1990)], saved=recs, saved_frame_limit={UID: 2})
+    result = await session(scale).run()
+    assert [m.weight_kg for m in result.measurements["bob"]] == [70.0]
+    assert not wrote(scale, 0x43, UID)
+    assert scale.saved == recs
 
 
 async def test_live_record_routed_to_the_right_person():

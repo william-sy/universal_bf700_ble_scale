@@ -144,6 +144,7 @@ class ScaleSession:
         self._assembler = RecordAssembler()
         self._users: dict[int, RemoteUser] = {}
         self._saved: dict[int, list[Measurement]] = defaultdict(list)
+        self._drained: set[int] = set()
         self._saved_target: int | None = None
         self._live: dict[int, list[Measurement]] = defaultdict(list)
         self._discarded: list[str] = []
@@ -331,14 +332,23 @@ class ScaleSession:
         uid = self._uids[person.key]
         self._saved_target = uid
         ack = await self._request(CMD_GET_SAVED, encode_uid(uid))
-        count = ack[4] if len(ack) > 4 and ack[3] == 0 else 0
+        # 0x41 ack is <parts> <status> on observed hardware; tolerate <status> <parts>.
+        count = 0
+        if len(ack) > 4 and ack[3] == 0:
+            count = ack[4]
+        elif len(ack) > 3 and (len(ack) == 4 or ack[4] == 0):
+            count = ack[3]
         if not count:
+            self._drained.add(uid)
             return
-        with suppress(SessionError):
+        try:
             await self._expect(
                 lambda f: f[1] == CMD_SAVED_MEASUREMENT and len(f) > 3 and f[3] >= f[2],
                 timeout=self._step_timeout * 2,
             )
+        except SessionError:
+            return
+        self._drained.add(uid)
 
     async def _delete_saved(self, uid: int) -> None:
         with suppress(SessionError):
@@ -450,30 +460,39 @@ class ScaleSession:
             for person in self._people:
                 await self._resolve_user(person)
                 await self._sync_profile(person)
+            saved_failed = False
             for person in self._people:
-                await self._fetch_saved(person)
+                try:
+                    await self._fetch_saved(person)
+                except SessionError as err:
+                    _LOGGER.warning("Saved fetch failed for %s: %s", person.profile.nickname, err)
+                    self._saved_target = None
+                    saved_failed = True
+                    break
             self._saved_target = None
-            try:
-                if not any(self._saved.values()):
-                    await self._take_unknown()
+            if not saved_failed:
+                try:
+                    if not any(self._saved.values()):
+                        await self._take_unknown()
+                    if not any(self._saved.values()) and not self._any_live():
+                        await self._measure()
+                except SessionError as err:
+                    _LOGGER.debug("Live phase ended early: %s", err)
                 if not any(self._saved.values()) and not self._any_live():
-                    await self._measure()
-            except SessionError as err:
-                _LOGGER.debug("Live phase ended early: %s", err)
-            if not any(self._saved.values()) and not self._any_live():
-                # The scale may have stored a weigh-in while we were waiting
-                # (it only pushes live results for a user we asked about).
-                for person in self._people:
-                    with suppress(SessionError):
-                        await self._fetch_saved(person)
-                self._saved_target = None
+                    # The scale may have stored a weigh-in while we were waiting
+                    # (it only pushes live results for a user we asked about).
+                    for person in self._people:
+                        with suppress(SessionError):
+                            await self._fetch_saved(person)
+                    self._saved_target = None
 
             for person in self._people:
                 uid = self._uids[person.key]
                 found = sorted([*self._saved[uid], *self._live[uid]], key=lambda m: m.timestamp)
                 if found:
                     self._result.measurements[person.key] = found
-                    await self._delete_saved(uid)
+                    if uid in self._drained:
+                        await self._delete_saved(uid)
             self._result.discarded = self._discarded
             self._result.users = sorted(self._users.values(), key=lambda u: u.index)
             return self._result
