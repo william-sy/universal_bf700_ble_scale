@@ -14,7 +14,7 @@ from homeassistant.components.sensor import (
     SensorEntityDescription,
     SensorStateClass,
 )
-from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfMass
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfEnergy, UnitOfMass
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import config_validation as cv
@@ -88,6 +88,20 @@ PERSON_SENSORS: tuple[PersonSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=2,
         value_fn=lambda m, h: m.bone_kg,
+    ),
+    PersonSensorDescription(
+        key="bmr",
+        translation_key="bmr",
+        native_unit_of_measurement=UnitOfEnergy.KILO_CALORIE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda m, h: m.bmr_kcal,
+    ),
+    PersonSensorDescription(
+        key="amr",
+        translation_key="amr",
+        native_unit_of_measurement=UnitOfEnergy.KILO_CALORIE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda m, h: m.amr_kcal,
     ),
     PersonSensorDescription(
         key="bmi",

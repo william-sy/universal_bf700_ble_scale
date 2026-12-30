@@ -289,6 +289,8 @@ class Measurement:
     body_water: float | None
     muscle: float | None
     bone_kg: float | None
+    bmr_kcal: int | None = None
+    amr_kcal: int | None = None
 
     @property
     def has_body_composition(self) -> bool:
@@ -314,10 +316,11 @@ def _opt(value: int, divisor: float) -> float | None:
 
 
 def decode_measurement(buf: bytes, *, now: datetime | None = None) -> Measurement | None:
-    """Decode the 16-byte measurement record."""
+    """Decode the 22-byte measurement record (16-byte minimum)."""
     if len(buf) < 16:
         return None
     ts, raw_weight, impedance, fat, water, muscle, bone = struct.unpack(">IHHHHHH", buf[:16])
+    bmr, amr = struct.unpack(">HH", buf[16:20]) if len(buf) >= 20 else (0, 0)
     ts &= 0x7FFFFFFF  # bit 31 is set by some firmwares (openScale #1500)
     now = now or datetime.now(UTC)
     try:
@@ -336,6 +339,8 @@ def decode_measurement(buf: bytes, *, now: datetime | None = None) -> Measuremen
         body_water=_opt(water, 10),
         muscle=_opt(muscle, 10),
         bone_kg=round(bone * WEIGHT_STEP_KG, 2) if bone else None,
+        bmr_kcal=bmr or None,
+        amr_kcal=amr or None,
     )
 
 

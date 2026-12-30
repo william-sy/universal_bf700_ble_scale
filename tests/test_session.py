@@ -28,11 +28,15 @@ ANN = Person("ann", 0x99, UserProfile("Ann", 165, date(1985, 1, 2), False, 2))
 NOW = int(datetime.now(UTC).timestamp())
 
 
-def record(weight_kg: float, *, imp=500, fat=215, water=550, muscle=420, bone=60, ts=NOW) -> bytes:
+def record(
+    weight_kg: float, *, imp=500, fat=215, water=550, muscle=420, bone=60, bmr=0, amr=0, ts=NOW
+) -> bytes:
     """22-byte record: ts, weight, imp, fat, water, muscle, bone, bmr, amr, bmi."""
-    return struct.pack(
-        ">IHHHHHH", ts, round(weight_kg / 0.05), imp, fat, water, muscle, bone
-    ) + bytes(6)
+    return (
+        struct.pack(">IHHHHHH", ts, round(weight_kg / 0.05), imp, fat, water, muscle, bone)
+        + struct.pack(">HH", bmr, amr)
+        + bytes(2)
+    )
 
 
 def frames_for_record(start: int, cmd: int, rec: bytes, uid: int | None = None):
@@ -58,7 +62,15 @@ class FakeScale:
     """Minimal scale simulator speaking the E7 or F7 dialect."""
 
     def __init__(
-        self, start=0xE7, users=(), saved=(), live=None, speaks=None, unknown=(), reference=False
+        self,
+        start=0xE7,
+        users=(),
+        saved=(),
+        live=None,
+        speaks=None,
+        unknown=(),
+        reference=False,
+        saved_ack_status_first=False,
     ):
         self.start = start
         self.speaks = speaks or start
@@ -68,6 +80,7 @@ class FakeScale:
         self.push_live = False  # push them without being asked
         self.written: list[bytes] = []
         self.cb = None
+        self.saved_ack_status_first = saved_ack_status_first  # alt 0x41 ack layout
         self.unknown = list(unknown)  # (id, ts, raw_weight, impedance)
         self.reference = reference
         self.assigned = None
@@ -120,9 +133,12 @@ class FakeScale:
         elif cmd == 0x35:
             self._send(bytes([s, 0xF0, 0x35, 0]))
         elif cmd == 0x41:
-            self._send(bytes([s, 0xF0, 0x41, 0, len(self.saved) * 2]))
-            for rec in self.saved:
-                self._send(*frames_for_record(s, 0x42, rec))
+            # Hardware: ack byte 3 = total parts, 0x42 frames numbered 1..N globally.
+            # Optionally emit the transposed status-first ack some firmware may use.
+            parts = [f for rec in self.saved for f in frames_for_record(s, 0x42, rec)]
+            ack_tail = [0, len(parts)] if self.saved_ack_status_first else [len(parts), 0]
+            self._send(bytes([s, 0xF0, 0x41, *ack_tail]))
+            self._send(*[f[:2] + bytes([len(parts), i + 1]) + f[4:] for i, f in enumerate(parts)])
         elif cmd == 0x43:
             self.saved.clear()
             self._send(bytes([s, 0xF0, 0x43, 0]))
@@ -202,6 +218,26 @@ async def test_saved_measurement_then_deleted():
     assert not any(w[1:2] == b"\x40" for w in scale.written)  # no live measure needed
 
 
+async def test_multiple_saved_measurements_drained_and_deleted():
+    # Hardware ack is f0 41 <total parts> 00, frames numbered globally (04, 01..04).
+    scale = FakeScale(users=[(UID, "BOB", 1990)], saved=[record(70.0), record(71.0)])
+    result = await session(scale).run()
+    assert [m.weight_kg for m in result.measurements["bob"]] == [70.0, 71.0]
+    assert scale.saved == []
+
+
+async def test_saved_ack_status_first_layout_accepted():
+    # Tolerated variant: f0 41 00 <total parts> (status-first, cf. issue #1).
+    scale = FakeScale(
+        users=[(UID, "BOB", 1990)],
+        saved=[record(70.0), record(71.0)],
+        saved_ack_status_first=True,
+    )
+    result = await session(scale).run()
+    assert [m.weight_kg for m in result.measurements["bob"]] == [70.0, 71.0]
+    assert scale.saved == []
+
+
 async def test_adds_unknown_user():
     scale = FakeScale(live=frames_for_record(0xE7, 0x59, record(60.0), UID))
     result = await session(scale).run()
@@ -248,6 +284,15 @@ async def test_stuck_12_80_placeholder_is_discarded():
 async def test_real_12_80_with_impedance_is_kept():
     m = decode_measurement(record(12.8, imp=600))
     assert m.is_valid
+
+
+def test_bmr_amr_decoding():
+    m = decode_measurement(record(80.0, bmr=1650, amr=2100))
+    assert (m.bmr_kcal, m.amr_kcal) == (1650, 2100)
+    m = decode_measurement(record(80.0))
+    assert (m.bmr_kcal, m.amr_kcal) == (None, None)
+    m = decode_measurement(record(80.0, bmr=1650)[:16])
+    assert (m.bmr_kcal, m.amr_kcal) == (None, None)
 
 
 async def test_silent_scale_raises():

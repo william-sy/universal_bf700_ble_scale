@@ -326,5 +326,7 @@ def _event_data(
         "body_water": m.body_water,
         "muscle": m.muscle,
         "bone_kg": m.bone_kg,
+        "bmr_kcal": m.bmr_kcal,
+        "amr_kcal": m.amr_kcal,
         "impedance": m.impedance,
     }

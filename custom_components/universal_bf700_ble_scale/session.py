@@ -331,7 +331,12 @@ class ScaleSession:
         uid = self._uids[person.key]
         self._saved_target = uid
         ack = await self._request(CMD_GET_SAVED, encode_uid(uid))
-        count = ack[4] if len(ack) > 4 and ack[3] == 0 else 0
+        # 0x41 ack is <parts> <status> on observed hardware; tolerate <status> <parts>.
+        count = 0
+        if len(ack) > 4 and ack[3] == 0:
+            count = ack[4]
+        elif len(ack) > 3 and (len(ack) == 4 or ack[4] == 0):
+            count = ack[3]
         if not count:
             return
         with suppress(SessionError):

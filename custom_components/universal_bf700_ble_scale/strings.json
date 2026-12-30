@@ -72,6 +72,12 @@
       "bone_mass": {
         "name": "Bone mass"
       },
+      "bmr": {
+        "name": "Basal metabolic rate"
+      },
+      "amr": {
+        "name": "Active metabolic rate"
+      },
       "bmi": {
         "name": "BMI"
       },
